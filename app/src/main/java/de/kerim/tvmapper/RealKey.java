@@ -249,11 +249,16 @@ final class RealKey {
         }
 
         Object[] target = null;
-        long until = System.currentTimeMillis() + 30_000;
+        long until = System.currentTimeMillis() + 120_000; // bis zu 2 Minuten
+        String firstNote = null;
         while (target == null && System.currentTimeMillis() < until) {
             target = AdbClient.findTlsPort(c, 5000);
-            if (target == null) Thread.sleep(2000);
+            if (target == null) {
+                if (firstNote == null) firstNote = AdbClient.lastNote;
+                Thread.sleep(3000);
+            }
         }
+        if (target == null && firstNote != null) Protokoll.add(c, firstNote);
         Protokoll.add(c, AdbClient.lastNote);
         return target;
     }
@@ -319,7 +324,20 @@ final class RealKey {
                 if (seenOtherVersion != null) {
                     Protokoll.add(c, "Altes Hilfsprogramm (Version " + seenOtherVersion + ") läuft noch – wird ersetzt");
                 } else {
-                    Protokoll.add(c, "Hilfsprogramm antwortet nicht");
+                    // Vielleicht startet der Wächter es gerade neu → bis zu 4 s abwarten, bevor ADB nötig ist
+                    for (int i = 0; i < 8; i++) {
+                        Thread.sleep(500);
+                        if (ping(c)) {
+                            status = "aktiv";
+                            lastEnsureFail = 0;
+                            Protokoll.add(c, "Wächter hat das Hilfsprogramm neu gestartet (ohne ADB)");
+                            return true;
+                        }
+                        if (seenOtherVersion != null) break;
+                    }
+                    Protokoll.add(c, seenOtherVersion != null
+                            ? "Altes Hilfsprogramm (Version " + seenOtherVersion + ") läuft noch – wird ersetzt"
+                            : "Hilfsprogramm antwortet nicht");
                 }
 
                 if (!AdbKey.exists(c)) {
@@ -353,8 +371,15 @@ final class RealKey {
                         + "if [ $(pgrep -f '" + pattern + "' | wc -l) -gt 0 ]; then pkill -9 -f '" + pattern + "' 2>/dev/null; sleep 0.3; echo HART_BEENDET; fi; "
                         + "echo NACHHER=$(pgrep -f '" + pattern + "' | wc -l); "
                         + "C=" + clsHead + "; "
-                        + "CLASSPATH=$(pm path " + pkg + " | head -1 | cut -d: -f2) setsid app_process /system/bin "
-                        + "${C}Server " + token(c) + " " + PORT + " " + version(c)
+                        + "A=$(pm path " + pkg + " | head -1 | cut -d: -f2); "
+                        // Wächter: startet das Hilfsprogramm sofort neu, wenn es taub wird oder abstürzt
+                        // (Ende mit 0 = gewollt beendet → Wächter hört auf; 30 schnelle Fehlstarts → aufhören)
+                        + "setsid sh -c '"
+                        + "n=0; while [ $n -lt 30 ]; do s=$(date +%s); "
+                        + "CLASSPATH=$1 app_process /system/bin $2 $3 $4 $5; r=$?; "
+                        + "[ $r -eq 0 ] && break; e=$(date +%s); "
+                        + "if [ $((e-s)) -lt 10 ]; then n=$((n+1)); else n=0; fi; sleep 1; done"
+                        + "' tvmapper_waechter \"$A\" ${C}Server " + token(c) + " " + PORT + " " + version(c)
                         + " </dev/null >/dev/null 2>&1 & sleep 2; "
                         + "if grep -qi ':" + String.format("%04X", PORT) + " ' /proc/net/tcp /proc/net/tcp6; "
                         + "then echo PORT_OFFEN; else echo PORT_ZU; fi";

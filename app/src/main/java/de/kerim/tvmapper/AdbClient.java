@@ -58,17 +58,19 @@ final class AdbClient {
 
     // ---------------- Port finden ----------------
 
-    /**
-     * Sucht den Port von „Debugging über WLAN“ auf diesem Gerät. Liefert {host, port} oder null.
-     * Jeder gefundene Port wird erst geprüft (ist er wirklich offen?), denn die Systemeigenschaft
-     * kann einen veralteten Port enthalten.
-     */
     /** Kurze Notiz zur letzten Port-Suche (fürs Protokoll). */
     static volatile String lastNote = "";
 
+    /**
+     * Sucht den Port von „Debugging über WLAN“ auf diesem Gerät. Liefert {host, port} oder null.
+     * Jeder Kandidat wird geprüft: Antwortet dort wirklich ADB?
+     * 1) Systemeigenschaft (schnell, kann veraltet sein)
+     * 2) Eigene Suche im Stick: alle möglichen Ports kurz antippen (1–3 s, zuverlässig)
+     * 3) Netzwerksuche (mDNS) als letzte Möglichkeit
+     */
     static Object[] findTlsPort(Context c, long timeoutMs) {
         String note = "";
-        // 1) Systemeigenschaft (schnell, aber evtl. veraltet → prüfen)
+        // 1) Systemeigenschaft
         try {
             Class<?> sp = Class.forName("android.os.SystemProperties");
             String v = (String) sp.getMethod("get", String.class).invoke(null, "service.adb.tls.port");
@@ -85,7 +87,27 @@ final class AdbClient {
             }
         } catch (Throwable ignored) {
         }
-        // 2) Netzwerk-Suche (mDNS) nach dem eigenen Gerät – liefert den aktuellen Port
+        // 2) Eigene Suche im Stick
+        try {
+            List<String> hosts = new ArrayList<>();
+            hosts.add("127.0.0.1");
+            for (InetAddress a : localAddresses()) {
+                if (a instanceof Inet4Address && !a.isLoopbackAddress()) hosts.add(a.getHostAddress());
+            }
+            for (String h : hosts) {
+                long t0 = System.currentTimeMillis();
+                Object[] ok = scan(h);
+                if (ok != null) {
+                    lastNote = note + "Suche im Stick: ADB-Port " + ok[1] + " gefunden (" + h + ", "
+                            + (System.currentTimeMillis() - t0) + " ms)";
+                    return ok;
+                }
+            }
+            note += "Suche im Stick ohne Ergebnis, ";
+        } catch (Throwable t) {
+            note += "Suche im Stick Fehler, ";
+        }
+        // 3) Netzwerk-Suche (mDNS)
         try {
             Object[] found = discover(c, timeoutMs);
             if (found != null) {
@@ -105,7 +127,56 @@ final class AdbClient {
         return null;
     }
 
-    /** Prüft, ob auf dem Port wirklich etwas lauscht – erst intern (127.0.0.1), dann über die WLAN-Adresse. */
+    /**
+     * Tippt alle in Frage kommenden Ports auf diesem Gerät kurz an (viele gleichzeitig)
+     * und prüft jeden offenen, ob ADB antwortet. Dauert typischerweise 1–3 Sekunden.
+     */
+    private static Object[] scan(final String host) throws Exception {
+        final int from = 30000, to = 65535, threads = 64;
+        final List<Integer> open = Collections.synchronizedList(new ArrayList<>());
+        final java.util.concurrent.atomic.AtomicInteger next = new java.util.concurrent.atomic.AtomicInteger(from);
+        Thread[] ts = new Thread[threads];
+        for (int i = 0; i < threads; i++) {
+            ts[i] = new Thread(() -> {
+                int p;
+                while ((p = next.getAndIncrement()) <= to) {
+                    if (p == RealKey.PORT) continue; // unser Hilfsprogramm
+                    try (Socket s = new Socket()) {
+                        s.connect(new InetSocketAddress(host, p), 150);
+                        open.add(p);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            ts[i].setDaemon(true);
+            ts[i].start();
+        }
+        for (Thread t : ts) t.join(20_000);
+        List<Integer> list;
+        synchronized (open) {
+            list = new ArrayList<>(open);
+        }
+        Collections.sort(list);
+        for (int p : list) {
+            if (isAdb(host, p)) return new Object[]{host, p};
+        }
+        return null;
+    }
+
+    /** Antwortet auf host:port wirklich ADB? (Begrüßung senden, Antwort prüfen) */
+    private static boolean isAdb(String host, int port) {
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress(host, port), 600);
+            s.setSoTimeout(1500);
+            write(s.getOutputStream(), A_CNXN, VERSION, MAX_DATA, "host::\0".getBytes(StandardCharsets.UTF_8));
+            Msg m = read(s.getInputStream());
+            return m.cmd == A_STLS || m.cmd == A_AUTH || m.cmd == A_CNXN;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** Prüft, ob auf dem Port ADB antwortet – erst intern (127.0.0.1), dann über die WLAN-Adresse. */
     private static Object[] probe(int port, String preferredHost) {
         List<String> hosts = new ArrayList<>();
         hosts.add("127.0.0.1");
@@ -117,11 +188,7 @@ final class AdbClient {
             }
         }
         for (String h : hosts) {
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress(h, port), 600);
-                return new Object[]{h, port};
-            } catch (Throwable ignored) {
-            }
+            if (isAdb(h, port)) return new Object[]{h, port};
         }
         return null;
     }
