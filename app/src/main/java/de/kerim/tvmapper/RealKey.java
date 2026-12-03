@@ -237,21 +237,31 @@ final class RealKey {
             }
         } catch (Throwable ignored) {
         }
-        try {
-            if (Settings.Global.getInt(cr, "adb_wifi_enabled", 0) != 1) {
-                Settings.Global.putInt(cr, "adb_wifi_enabled", 1);
-                Protokoll.add(c, "Debugging über WLAN war aus – eingeschaltet");
-                Thread.sleep(3000);
-            }
-        } catch (InterruptedException e) {
-            throw e;
-        } catch (Throwable ignored) {
-        }
-
         Object[] target = null;
         long until = System.currentTimeMillis() + 120_000; // bis zu 2 Minuten
         String firstNote = null;
+        boolean firstOn = true, loggedWaitWifi = false;
         while (target == null && System.currentTimeMillis() < until) {
+            // Debugging über WLAN (wieder) einschalten – Google TV schaltet es z. B. nach dem Start
+            // gleich wieder ab, wenn das WLAN noch nicht verbunden war. Daher in jeder Runde prüfen.
+            if (!wifiDebuggingOn(cr)) {
+                if (!wifiConnected(c)) {
+                    if (!loggedWaitWifi) {
+                        Protokoll.add(c, "Warte auf WLAN-Verbindung …");
+                        loggedWaitWifi = true;
+                    }
+                    Thread.sleep(2000);
+                    continue;
+                }
+                try {
+                    Settings.Global.putInt(cr, "adb_wifi_enabled", 1);
+                } catch (Throwable ignored) {
+                }
+                Protokoll.add(c, firstOn ? "Debugging über WLAN war aus – eingeschaltet"
+                        : "Debugging über WLAN wurde wieder abgeschaltet – erneut eingeschaltet");
+                Thread.sleep(3000);
+            }
+            firstOn = false;
             target = AdbClient.findTlsPort(c, 5000);
             if (target == null) {
                 if (firstNote == null) firstNote = AdbClient.lastNote;
@@ -261,6 +271,28 @@ final class RealKey {
         if (target == null && firstNote != null) Protokoll.add(c, firstNote);
         Protokoll.add(c, AdbClient.lastNote);
         return target;
+    }
+
+    private static boolean wifiDebuggingOn(ContentResolver cr) {
+        try {
+            return Settings.Global.getInt(cr, "adb_wifi_enabled", 0) == 1;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** Ist der Stick per WLAN verbunden? (Ohne WLAN schaltet Android das Debugging über WLAN sofort ab.) */
+    private static boolean wifiConnected(Context c) {
+        try {
+            android.net.ConnectivityManager cm = c.getSystemService(android.net.ConnectivityManager.class);
+            if (cm == null) return true;
+            android.net.Network n = cm.getActiveNetwork();
+            if (n == null) return false;
+            android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+            return nc != null && nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+        } catch (Throwable t) {
+            return true; // im Zweifel einfach versuchen
+        }
     }
 
     /** Führt einen Befehl per ADB aus (erst gefundene Adresse, dann 127.0.0.1). */
@@ -456,8 +488,9 @@ final class RealKey {
     private static final AtomicBoolean busy = new AtomicBoolean(false);
 
     /** Prüfen/Starten im Hintergrund (ohne Zeitsperre), nie doppelt gleichzeitig. */
-    static void checkAsync(Context c, boolean restart) {
-        if (!busy.compareAndSet(false, true)) return;
+    /** @return false, wenn schon eine Suche/ein Start läuft (dann passiert nichts Neues) */
+    static boolean checkAsync(Context c, boolean restart) {
+        if (!busy.compareAndSet(false, true)) return false;
         final Context app = c.getApplicationContext();
         new Thread(() -> {
             try {
@@ -475,6 +508,7 @@ final class RealKey {
                 busy.set(false);
             }
         }).start();
+        return true;
     }
 
     /** Wie ensure(), startet aber auch neu, wenn das alte Hilfsprogramm noch antwortet. */

@@ -434,8 +434,13 @@ public class MainActivity extends Activity {
         Button btnActivate = button("Dienst aktivieren", v -> onActivateClicked());
         Button btnTest = button("Play/Pause testen", v -> onTestClicked());
         Button btnRealRestart = button("Echte Taste neu starten", v -> {
-            Toast.makeText(this, "Echte Taste wird neu gestartet …", Toast.LENGTH_SHORT).show();
-            RealKey.checkAsync(this, true);
+            if (RealKey.checkAsync(this, true)) {
+                Toast.makeText(this, "Echte Taste wird neu gestartet …", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "Suche läuft bereits – bitte kurz warten", Toast.LENGTH_LONG).show();
+                Protokoll.add(this, "Knopf „Neu starten“: Suche läuft bereits");
+                refresh();
+            }
         });
         left.addView(btnLearn);
         left.addView(btnMethod);

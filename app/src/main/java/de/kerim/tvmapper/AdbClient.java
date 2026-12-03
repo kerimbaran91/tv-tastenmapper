@@ -132,7 +132,8 @@ final class AdbClient {
      * und prüft jeden offenen, ob ADB antwortet. Dauert typischerweise 1–3 Sekunden.
      */
     private static Object[] scan(final String host) throws Exception {
-        final int from = 30000, to = 65535, threads = 64;
+        // Android vergibt solche Ports im Bereich 32768–60999 → nur dort suchen, mit mehr gleichzeitigen Prüfungen
+        final int from = 32768, to = 60999, threads = 128;
         final List<Integer> open = Collections.synchronizedList(new ArrayList<>());
         final java.util.concurrent.atomic.AtomicInteger next = new java.util.concurrent.atomic.AtomicInteger(from);
         Thread[] ts = new Thread[threads];
